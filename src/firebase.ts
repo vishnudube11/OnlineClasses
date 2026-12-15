@@ -52,3 +52,13 @@ function createAuth(): Auth {
 }
 
 export const auth = createAuth();
+
+if (Platform.OS === "web") {
+  try {
+    auth.useDeviceLanguage();
+  } catch {
+    // ignore
+  }
+}
+
+export { firebaseConfig };

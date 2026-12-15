@@ -1,4 +1,5 @@
 import { useAuth } from "@/src/context/AuthContext";
+import { firebaseConfig } from "@/src/firebase";
 import { DEFAULT_TITLE } from "@/src/seo/config";
 import SeoHead from "@/src/seo/SeoHead";
 import { Ionicons } from "@expo/vector-icons";
@@ -9,6 +10,7 @@ import {
   ActivityIndicator,
   Animated,
   Image,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -148,18 +150,16 @@ export default function LoginScreen() {
           <Text style={styles.errorText}>{loginError}</Text>
         ) : null}
 
-        <FirebaseRecaptchaVerifierModal
-          ref={recaptchaRef}
-          firebaseConfig={{
-            apiKey: process.env.EXPO_PUBLIC_FIREBASE_API_KEY,
-            authDomain: process.env.EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN,
-            projectId: process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID,
-            storageBucket: process.env.EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET,
-            messagingSenderId:
-              process.env.EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
-            appId: process.env.EXPO_PUBLIC_FIREBASE_APP_ID,
-          }}
-        />
+        {Platform.OS !== "web" ? (
+          <FirebaseRecaptchaVerifierModal
+            ref={recaptchaRef}
+            firebaseConfig={firebaseConfig}
+          />
+        ) : (
+          React.createElement("div", {
+            id: "recaptcha-container",
+          })
+        )}
 
         <View style={styles.phoneBox}>
           <Text style={styles.phoneTitle}>Or login with mobile</Text>
@@ -177,7 +177,7 @@ export default function LoginScreen() {
               <TextInput
                 value={otp}
                 onChangeText={setOtp}
-                placeholder="Enter OTP"
+                placeholder="Enter 6-digit code"
                 placeholderTextColor="rgba(255,255,255,0.35)"
                 keyboardType="number-pad"
                 style={styles.phoneInput}
@@ -187,7 +187,16 @@ export default function LoginScreen() {
                   styles.otpButton,
                   pressed && styles.buttonPressed,
                 ]}
-                onPress={() => verifyOtp(otp)}
+                onPress={async () => {
+                  setLoginError("");
+                  try {
+                    await verifyOtp(otp);
+                  } catch (error: any) {
+                    setLoginError(
+                      error?.message || "Invalid code. Check the SMS and try again.",
+                    );
+                  }
+                }}
                 disabled={isLoading || otp.trim().length < 4}
               >
                 <LinearGradient
@@ -206,13 +215,44 @@ export default function LoginScreen() {
             </>
           ) : (
             <Pressable
+              nativeID="send-otp-button"
               style={({ pressed }) => [
                 styles.otpButton,
                 pressed && styles.buttonPressed,
               ]}
               onPress={async () => {
-                setRecaptchaVerifier(recaptchaRef.current);
-                await sendOtp(phone, recaptchaRef.current);
+                setLoginError("");
+                try {
+                  if (Platform.OS !== "web") {
+                    setRecaptchaVerifier(recaptchaRef.current);
+                    await sendOtp(phone, recaptchaRef.current);
+                    return;
+                  }
+                  await sendOtp(phone);
+                } catch (error: any) {
+                  const code = String(error?.code || "");
+                  if (code === "auth/invalid-phone-number") {
+                    setLoginError("Enter a valid number with country code, e.g. +91XXXXXXXXXX.");
+                    return;
+                  }
+                  if (code === "auth/too-many-requests") {
+                    setLoginError("Too many SMS attempts. Wait a few minutes and try again.");
+                    return;
+                  }
+                  if (code === "auth/operation-not-allowed") {
+                    setLoginError(
+                      "Phone sign-in is off in Firebase. Enable Phone under Authentication → Sign-in method.",
+                    );
+                    return;
+                  }
+                  if (code === "auth/captcha-check-failed") {
+                    setLoginError(
+                      "reCAPTCHA failed. Use https://www.online-classes.in (Firebase does not allow phone auth on localhost).",
+                    );
+                    return;
+                  }
+                  setLoginError(error?.message || "Could not send OTP.");
+                }
               }}
               disabled={isLoading || phone.trim().length < 8}
             >
@@ -230,6 +270,9 @@ export default function LoginScreen() {
               </LinearGradient>
             </Pressable>
           )}
+          <Text style={styles.smsHint}>
+            You may receive an SMS for verification. Standard rates apply.
+          </Text>
         </View>
 
         <Text style={styles.legalText}>
@@ -391,6 +434,13 @@ const styles = StyleSheet.create({
     fontSize: 17,
     fontWeight: "700",
     letterSpacing: 0.2,
+  },
+  smsHint: {
+    color: "rgba(255,255,255,0.35)",
+    fontSize: 11,
+    textAlign: "center",
+    lineHeight: 16,
+    marginTop: 10,
   },
   legalText: {
     color: "rgba(255,255,255,0.3)",

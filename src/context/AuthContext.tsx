@@ -8,12 +8,14 @@ import {
   getRedirectResult,
   onAuthStateChanged,
   PhoneAuthProvider,
+  RecaptchaVerifier,
   signInWithCredential,
   signInWithPhoneNumber,
   signInWithPopup,
   signInWithRedirect,
   signOut,
   browserPopupRedirectResolver,
+  type ConfirmationResult,
   type User as FirebaseUser,
 } from "firebase/auth";
 import React, {
@@ -74,12 +76,26 @@ function mapFirebaseUser(fbUser: FirebaseUser): User {
   };
 }
 
+function toE164Phone(raw: string): string {
+  const trimmed = raw.trim().replace(/[\s-]/g, "");
+  if (trimmed.startsWith("+")) {
+    return `+${trimmed.slice(1).replace(/\D/g, "")}`;
+  }
+  const digits = trimmed.replace(/\D/g, "");
+  if (digits.length === 10) {
+    return `+91${digits}`;
+  }
+  return `+${digits}`;
+}
+
 function useFirebaseSession() {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [recaptchaVerifier, setRecaptchaVerifier] =
     useState<FirebaseRecaptchaVerifierModal | null>(null);
   const [verificationId, setVerificationId] = useState<string | null>(null);
+  const confirmationRef = React.useRef<ConfirmationResult | null>(null);
+  const webRecaptchaRef = React.useRef<RecaptchaVerifier | null>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser: FirebaseUser | null) => {
@@ -94,36 +110,103 @@ function useFirebaseSession() {
     void getRedirectResult(auth, browserPopupRedirectResolver).catch(() => {});
   }, []);
 
+  const clearWebRecaptcha = () => {
+    if (Platform.OS !== "web") return;
+    try {
+      webRecaptchaRef.current?.clear();
+    } catch {
+      // ignore
+    }
+    webRecaptchaRef.current = null;
+    if (typeof document !== "undefined") {
+      const el = document.getElementById("recaptcha-container");
+      if (el) el.innerHTML = "";
+    }
+  };
+
+  const getWebRecaptcha = async () => {
+    if (typeof document === "undefined") {
+      throw new Error("Phone login is only available in the browser.");
+    }
+    const container = document.getElementById("recaptcha-container");
+    if (!container) {
+      throw new Error("reCAPTCHA is not ready. Refresh the page and try again.");
+    }
+    clearWebRecaptcha();
+    const verifier = new RecaptchaVerifier(auth, "recaptcha-container", {
+      size: "invisible",
+      callback: () => {},
+      "expired-callback": () => {
+        clearWebRecaptcha();
+      },
+    });
+    webRecaptchaRef.current = verifier;
+    await verifier.render();
+    return verifier;
+  };
+
   const sendOtp = async (
     phoneNumber: string,
     verifier?: FirebaseRecaptchaVerifierModal | null,
   ) => {
-    const activeVerifier = verifier ?? recaptchaVerifier;
-    if (!activeVerifier) {
-      throw new Error("Recaptcha verifier not ready");
+    const formatted = toE164Phone(phoneNumber);
+    if (!/^\+[1-9]\d{7,14}$/.test(formatted)) {
+      throw new Error("Enter a valid mobile number with country code, e.g. +91XXXXXXXXXX");
     }
+
     setIsLoading(true);
     try {
+      if (Platform.OS === "web") {
+        const appVerifier = await getWebRecaptcha();
+        const confirmation = await signInWithPhoneNumber(
+          auth,
+          formatted,
+          appVerifier,
+        );
+        confirmationRef.current = confirmation;
+        setVerificationId(confirmation.verificationId);
+        return;
+      }
+
+      const activeVerifier = verifier ?? recaptchaVerifier;
+      if (!activeVerifier) {
+        throw new Error("Recaptcha verifier not ready");
+      }
       const confirmation = await signInWithPhoneNumber(
         auth,
-        phoneNumber,
+        formatted,
         activeVerifier as any,
       );
+      confirmationRef.current = confirmation;
       setVerificationId(confirmation.verificationId);
+    } catch (error) {
+      if (Platform.OS === "web") {
+        clearWebRecaptcha();
+      }
+      throw error;
     } finally {
       setIsLoading(false);
     }
   };
 
   const verifyOtp = async (code: string) => {
-    if (!verificationId) {
-      throw new Error("Missing verificationId");
+    const trimmed = code.trim();
+    if (!trimmed) {
+      throw new Error("Enter the 6-digit code from SMS");
     }
     setIsLoading(true);
     try {
-      const credential = PhoneAuthProvider.credential(verificationId, code);
-      await signInWithCredential(auth, credential);
+      if (confirmationRef.current) {
+        await confirmationRef.current.confirm(trimmed);
+      } else if (verificationId) {
+        const credential = PhoneAuthProvider.credential(verificationId, trimmed);
+        await signInWithCredential(auth, credential);
+      } else {
+        throw new Error("Request an OTP first");
+      }
+      confirmationRef.current = null;
       setVerificationId(null);
+      clearWebRecaptcha();
     } finally {
       setIsLoading(false);
     }
